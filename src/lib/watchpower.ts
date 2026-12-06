@@ -1,5 +1,5 @@
 import {Capacitor} from "@capacitor/core";
-import {getJson} from "./http";
+import {getJson, type HttpResult} from "./http";
 
 export namespace WatchPower {
   export interface SessionData {
@@ -46,6 +46,16 @@ export namespace WatchPower {
 
   /** User not found (261) or wrong password (16). */
   export const isCredentialError = (err: number): boolean => err === 261 || err === 16;
+
+  /**
+   * The server no longer accepts the session. Every login keeps the token but
+   * issues a new secret, so logging in anywhere else (another phone, the
+   * official app) makes requests signed with the old one fail with ERR_SIGN
+   * (4). An unknown or expired token gets ERR_NO_AUTH (10).
+   */
+  export class SessionError extends Error {}
+
+  const isSessionError = (err: number): boolean => err === 4 || err === 10;
 
   const sha1 = async (input: string): Promise<string> => {
     const digest = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(input));
@@ -126,15 +136,25 @@ export namespace WatchPower {
   /** The fields of a device that the data endpoint needs. */
   export type DeviceAddress = Pick<DeviceInfo, "pn" | "devcode" | "sn" | "devaddr">;
 
-  type GetDevicesResponse = SuccessResponse<DeviceInfo[]> | ErrorResponse;
-
-  export const getDevices = async (session: SessionContext): Promise<GetDevicesResponse> => {
+  /** GETs an endpoint signed with the session. Throws SessionError when the server rejects the session. */
+  const getSigned = async <T>(session: SessionContext, baseParams: string): Promise<HttpResult<ApiResponse<T>>> => {
     const { secret, token } = session;
-    const baseParams = `&action=webQueryDeviceEs&${SUFFIX_CONTEXT}`;
     const salt = await generateHashedSalt();
     const signature = await sha1(salt + secret + token + baseParams);
 
-    const resp = await getJson<ApiResponse<{ device: DeviceInfo[] }>>(`${BASE_URL}?sign=${signature}&salt=${salt}&token=${token}${baseParams}`);
+    const resp = await getJson<ApiResponse<T>>(`${BASE_URL}?sign=${signature}&salt=${salt}&token=${token}${baseParams}`);
+
+    if (resp.data && isSessionError(resp.data.err)) {
+      throw new SessionError(`Session rejected (error ${resp.data.err}).`);
+    }
+
+    return resp;
+  };
+
+  type GetDevicesResponse = SuccessResponse<DeviceInfo[]> | ErrorResponse;
+
+  export const getDevices = async (session: SessionContext): Promise<GetDevicesResponse> => {
+    const resp = await getSigned<{ device: DeviceInfo[] }>(session, `&action=webQueryDeviceEs&${SUFFIX_CONTEXT}`);
 
     if (!resp.ok || !resp.data) {
       return {
@@ -163,12 +183,8 @@ export namespace WatchPower {
   type GetDeviceDataResponse = SuccessResponse<readonly InverterDataPoint[]> | ErrorResponse;
 
   export const getDeviceData = async (session: SessionContext, device: DeviceAddress, isoDateString: string): Promise<GetDeviceDataResponse> => {
-    const { secret, token } = session;
     const baseParams = `&action=queryDeviceDataOneDay&pn=${device.pn}&devcode=${device.devcode}&sn=${device.sn}&devaddr=${device.devaddr}&date=${isoDateString}&${SUFFIX_CONTEXT}`;
-    const salt = await generateHashedSalt();
-    const signature = await sha1(salt + secret + token + baseParams);
-
-    const resp = await getJson<ApiResponse<InverterRawData>>(`${BASE_URL}?sign=${signature}&salt=${salt}&token=${token}${baseParams}`);
+    const resp = await getSigned<InverterRawData>(session, baseParams);
 
     if (!resp.ok || !resp.data) {
       return {

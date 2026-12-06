@@ -157,7 +157,21 @@ export const AccountsProvider = (props: React.PropsWithChildren<{ readonly fallb
     }
 
     const session = isExpired(account.session) ? await refreshSession(username) : account.session!;
-    return fn(session);
+    try {
+      return await fn(session);
+    } catch (error) {
+      if (!(error instanceof WatchPower.SessionError)) {
+        throw error;
+      }
+
+      // Logging in again invalidates the previous session, so if a concurrent
+      // request already did, use its session instead of undoing it.
+      const latest = accountsRef.current.find((a) => a.username === username)?.session ?? null;
+      const fresh = latest && !isExpired(latest) && latest.secret !== session.secret
+        ? latest
+        : await refreshSession(username);
+      return fn(fresh);
+    }
   }, [refreshSession]);
 
   const enterAccount = useCallback((username: string) => {
